@@ -136,6 +136,7 @@ from hermes_constants import OPENROUTER_BASE_URL, OPENROUTER_MODELS_URL
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS,
     MEMORY_GUIDANCE, SESSION_SEARCH_GUIDANCE, SKILLS_GUIDANCE,
+    HERMES_SYSTEM_PROMPT_WARNING_CHARS, _estimate_tokens,
 )
 from agent.model_metadata import (
     fetch_model_metadata, get_model_context_length,
@@ -1385,6 +1386,7 @@ class AIAgent:
         #   6. Current date & time (frozen at build time)
         #   7. Platform-specific formatting hint
         prompt_parts = [DEFAULT_AGENT_IDENTITY]
+        prompt_metrics: Dict[str, str] = {"identity": DEFAULT_AGENT_IDENTITY}
 
         # Tool-aware behavioral guidance: only inject when the tools are loaded
         tool_guidance = []
@@ -1395,44 +1397,67 @@ class AIAgent:
         if "skill_manage" in self.valid_tool_names:
             tool_guidance.append(SKILLS_GUIDANCE)
         if tool_guidance:
-            prompt_parts.append(" ".join(tool_guidance))
+            joined_guidance = " ".join(tool_guidance)
+            prompt_parts.append(joined_guidance)
+            prompt_metrics["tool_guidance"] = joined_guidance
 
         # Note: ephemeral_system_prompt is NOT included here. It's injected at
         # API-call time only so it stays out of the cached/stored system prompt.
         if system_message is not None:
             prompt_parts.append(system_message)
+            prompt_metrics["gateway_system_message"] = system_message
 
         if self._memory_store:
             if self._memory_enabled:
                 mem_block = self._memory_store.format_for_system_prompt("memory")
                 if mem_block:
                     prompt_parts.append(mem_block)
+                    prompt_metrics["memory_block"] = mem_block
             # USER.md is always included when enabled -- Honcho prefetch is additive.
             if self._user_profile_enabled:
                 user_block = self._memory_store.format_for_system_prompt("user")
                 if user_block:
                     prompt_parts.append(user_block)
+                    prompt_metrics["user_block"] = user_block
 
         has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage'])
         skills_prompt = build_skills_system_prompt() if has_skills_tools else ""
         if skills_prompt:
             prompt_parts.append(skills_prompt)
+            prompt_metrics["skills_prompt"] = skills_prompt
 
         if not self.skip_context_files:
             context_files_prompt = build_context_files_prompt()
             if context_files_prompt:
                 prompt_parts.append(context_files_prompt)
+                prompt_metrics["context_files_prompt"] = context_files_prompt
 
         now = datetime.now()
-        prompt_parts.append(
-            f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}"
-        )
+        conversation_started = f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}"
+        prompt_parts.append(conversation_started)
+        prompt_metrics["conversation_started"] = conversation_started
 
         platform_key = (self.platform or "").lower().strip()
         if platform_key in PLATFORM_HINTS:
-            prompt_parts.append(PLATFORM_HINTS[platform_key])
+            platform_hint = PLATFORM_HINTS[platform_key]
+            prompt_parts.append(platform_hint)
+            prompt_metrics["platform_hint"] = platform_hint
 
-        return "\n\n".join(prompt_parts)
+        system_prompt = "\n\n".join(prompt_parts)
+        component_sizes = {key: len(value) for key, value in prompt_metrics.items() if value}
+        prompt_stats = {
+            "boundary": "hermes_system_prompt",
+            "prompt_chars": len(system_prompt),
+            "prompt_estimated_tokens": _estimate_tokens(system_prompt),
+            "prompt_component_sizes": component_sizes,
+            "prompt_warning_threshold_exceeded": len(system_prompt) > HERMES_SYSTEM_PROMPT_WARNING_CHARS,
+        }
+        self._last_system_prompt_metrics = prompt_stats
+        if len(system_prompt) > HERMES_SYSTEM_PROMPT_WARNING_CHARS:
+            logger.warning("Prompt budget warning: %s", prompt_stats)
+        else:
+            logger.info("Prompt budget: %s", prompt_stats)
+        return system_prompt
     
     def _invalidate_system_prompt(self):
         """
@@ -3078,6 +3103,19 @@ class AIAgent:
             # Calculate approximate request size for logging
             total_chars = sum(len(str(msg)) for msg in api_messages)
             approx_tokens = total_chars // 4  # Rough estimate: 4 chars per token
+            message_batch_stats = {
+                "boundary": "hermes_request_message_batch",
+                "prompt_chars": total_chars,
+                "prompt_estimated_tokens": _estimate_tokens("".join(str(msg) for msg in api_messages)),
+                "prompt_component_sizes": {
+                    "message_count": len(api_messages),
+                    "system_message_chars": len(str(api_messages[0])) if api_messages and api_messages[0].get("role") == "system" else 0,
+                    "conversation_chars": total_chars,
+                },
+                "prompt_warning_threshold_exceeded": False,
+            }
+            self._last_request_prompt_metrics = message_batch_stats
+            logger.info("Prompt budget: %s", message_batch_stats)
             
             # Thinking spinner for quiet mode (animated during API call)
             thinking_spinner = None

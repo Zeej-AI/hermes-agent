@@ -11,8 +11,10 @@ from agent.prompt_builder import (
     build_skills_system_prompt,
     build_context_files_prompt,
     CONTEXT_FILE_MAX_CHARS,
+    CONTEXT_FILES_GLOBAL_MAX_CHARS,
     DEFAULT_AGENT_IDENTITY,
     PLATFORM_HINTS,
+    SKILLS_PROMPT_MAX_CHARS,
 )
 
 
@@ -165,6 +167,19 @@ class TestBuildSkillsSystemPrompt:
         # "search" should appear only once per category
         assert result.count("- search") == 1
 
+    def test_caps_total_skills_prompt_while_preserving_skill_names(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        cat_dir = tmp_path / "skills" / "analysis"
+        for idx in range(25):
+            d = cat_dir / f"skill-{idx}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(
+                f"---\ndescription: {'Very long description ' * 20}\n---\n"
+            )
+        result = build_skills_system_prompt()
+        assert len(result) <= SKILLS_PROMPT_MAX_CHARS
+        assert "skill-0" in result
+
 
 # =========================================================================
 # Context files prompt builder
@@ -212,6 +227,14 @@ class TestBuildContextFilesPrompt:
         result = build_context_files_prompt(cwd=str(tmp_path))
         assert "Top level" in result
         assert "Src-specific" in result
+
+    def test_global_context_cap_applies_across_sections(self, tmp_path):
+        (tmp_path / "AGENTS.md").write_text("A" * (CONTEXT_FILE_MAX_CHARS + 5000))
+        (tmp_path / ".cursorrules").write_text("B" * (CONTEXT_FILE_MAX_CHARS + 5000))
+        (tmp_path / "SOUL.md").write_text("C" * (CONTEXT_FILE_MAX_CHARS + 5000))
+        result = build_context_files_prompt(cwd=str(tmp_path))
+        assert len(result) <= CONTEXT_FILES_GLOBAL_MAX_CHARS + 200
+        assert "Project Context" in result
 
 
 # =========================================================================

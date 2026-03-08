@@ -118,8 +118,11 @@ PLATFORM_HINTS = {
 }
 
 CONTEXT_FILE_MAX_CHARS = 20_000
+CONTEXT_FILES_GLOBAL_MAX_CHARS = 20_000
 CONTEXT_TRUNCATE_HEAD_RATIO = 0.7
 CONTEXT_TRUNCATE_TAIL_RATIO = 0.2
+SKILLS_PROMPT_MAX_CHARS = 4_000
+HERMES_SYSTEM_PROMPT_WARNING_CHARS = 18_000
 
 
 # =========================================================================
@@ -142,6 +145,28 @@ def _read_skill_description(skill_file: Path, max_chars: int = 60) -> str:
     except Exception:
         pass
     return ""
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _log_prompt_metrics(*, boundary: str, components: dict[str, str], warning_chars: int) -> None:
+    component_sizes = {key: len(value) for key, value in components.items() if value}
+    prompt_chars = sum(component_sizes.values())
+    payload = {
+        "boundary": boundary,
+        "prompt_chars": prompt_chars,
+        "prompt_estimated_tokens": _estimate_tokens("".join(components.values())),
+        "prompt_component_sizes": component_sizes,
+        "prompt_warning_threshold_exceeded": prompt_chars > warning_chars,
+    }
+    if prompt_chars > warning_chars:
+        logger.warning("Prompt budget warning: %s", payload)
+    else:
+        logger.info("Prompt budget: %s", payload)
 
 
 def build_skills_system_prompt() -> str:
@@ -188,36 +213,54 @@ def build_skills_system_prompt() -> str:
             except Exception as e:
                 logger.debug("Could not read skill description %s: %s", desc_file, e)
 
-    index_lines = []
-    for category in sorted(skills_by_category.keys()):
-        cat_desc = category_descriptions.get(category, "")
-        if cat_desc:
-            index_lines.append(f"  {category}: {cat_desc}")
-        else:
-            index_lines.append(f"  {category}:")
-        # Deduplicate and sort skills within each category
-        seen = set()
-        for name, desc in sorted(skills_by_category[category], key=lambda x: x[0]):
-            if name in seen:
-                continue
-            seen.add(name)
-            if desc:
-                index_lines.append(f"    - {name}: {desc}")
-            else:
-                index_lines.append(f"    - {name}")
-
-    return (
+    prefix = (
         "## Skills (mandatory)\n"
         "Before replying, scan the skills below. If one clearly matches your task, "
         "load it with skill_view(name) and follow its instructions. "
         "If a skill has issues, fix it with skill_manage(action='patch').\n"
         "\n"
         "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n"
-        "\n"
-        "If none match, proceed normally without loading a skill."
     )
+    suffix = "\n</available_skills>\n\nIf none match, proceed normally without loading a skill."
+    index_lines = []
+    base_length = len(prefix) + len(suffix)
+    for category in sorted(skills_by_category.keys()):
+        cat_desc = category_descriptions.get(category, "")
+        if cat_desc:
+            header_line = f"  {category}: {cat_desc}"
+        else:
+            header_line = f"  {category}:"
+        index_lines.append(header_line)
+        # Deduplicate and sort skills within each category
+        seen = set()
+        for name, desc in sorted(skills_by_category[category], key=lambda x: x[0]):
+            if name in seen:
+                continue
+            seen.add(name)
+            entry = f"    - {name}: {desc}" if desc else f"    - {name}"
+            projected = base_length + sum(len(line) + 1 for line in index_lines) + len(entry) + 1
+            if projected <= SKILLS_PROMPT_MAX_CHARS:
+                index_lines.append(entry)
+                continue
+            if desc:
+                trimmed_desc = desc
+                while trimmed_desc:
+                    trimmed_desc = trimmed_desc[:-8].rstrip()
+                    candidate = f"    - {name}: {trimmed_desc}..." if trimmed_desc else f"    - {name}"
+                    projected = base_length + sum(len(line) + 1 for line in index_lines) + len(candidate) + 1
+                    if projected <= SKILLS_PROMPT_MAX_CHARS:
+                        index_lines.append(candidate)
+                        break
+                else:
+                    if base_length + sum(len(line) + 1 for line in index_lines) + len(f"    - {name}") + 1 <= SKILLS_PROMPT_MAX_CHARS:
+                        index_lines.append(f"    - {name}")
+            elif base_length + sum(len(line) + 1 for line in index_lines) + len(entry) + 1 <= SKILLS_PROMPT_MAX_CHARS:
+                index_lines.append(entry)
+        if base_length + sum(len(line) + 1 for line in index_lines) >= SKILLS_PROMPT_MAX_CHARS:
+            break
+
+    prompt = prefix + "\n".join(index_lines) + suffix
+    return prompt[:SKILLS_PROMPT_MAX_CHARS].rstrip()
 
 
 # =========================================================================
@@ -336,4 +379,5 @@ def build_context_files_prompt(cwd: Optional[str] = None) -> str:
 
     if not sections:
         return ""
-    return "# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n" + "\n".join(sections)
+    prompt = "# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n" + "\n".join(sections)
+    return _truncate_content(prompt, "project context", max_chars=CONTEXT_FILES_GLOBAL_MAX_CHARS)
