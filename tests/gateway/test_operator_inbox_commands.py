@@ -108,6 +108,66 @@ class OperatorInboxCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("job_123", result)
         self.assertIn("CONFIRM DESTRUCTIVE CHANGE", result)
 
+    async def test_handle_ops_openclaw_gateway_status_formats_health(self) -> None:
+        runner = _make_runner()
+        event = _make_event("/ops openclaw-gateway status")
+
+        with patch("pablo_prime.operator_runner.run_read_only") as run_read_only:
+            run_read_only.return_value = {
+                "result": {
+                    "installed": True,
+                    "healthy": True,
+                    "port": 18789,
+                    "port_listening": True,
+                    "launch_agent_path": "/tmp/ai.openclaw.pablo-prime.plist",
+                    "service": {"running": True},
+                }
+            }
+            result = await runner._handle_ops_command(event)
+
+        self.assertIn("18789", result)
+        self.assertIn("Healthy: `True`", result)
+
+    async def test_handle_ops_browser_status_formats_lane_readiness(self) -> None:
+        runner = _make_runner()
+        event = _make_event("/ops browser status")
+
+        with patch("pablo_prime.operator_runner.run_read_only") as run_read_only:
+            run_read_only.return_value = {
+                "result": {
+                    "browser_control": {
+                        "healthy": True,
+                        "port": 18791,
+                        "port_listening": True,
+                        "url": "http://127.0.0.1:18791/",
+                    },
+                    "capabilities": {
+                        "standard": {"browser": True, "browser_ready": True},
+                        "research": {"browser": True, "browser_ready": True},
+                    },
+                }
+            }
+            result = await runner._handle_ops_command(event)
+
+        self.assertIn("18791", result)
+        self.assertIn("ready `True`", result)
+
+    async def test_handle_ops_signoff_latest_returns_paths(self) -> None:
+        runner = _make_runner()
+        event = _make_event("/ops signoff latest")
+
+        with patch("pablo_prime.operator_runner.run_read_only") as run_read_only:
+            run_read_only.return_value = {
+                "result": {
+                    "latest_summary_path": "/tmp/signoff-latest.md",
+                    "latest_report_path": "/tmp/signoff-latest.json",
+                }
+            }
+            result = await runner._handle_ops_command(event)
+
+        self.assertIn("/tmp/signoff-latest.md", result)
+        self.assertIn("/tmp/signoff-latest.json", result)
+
 
 if __name__ == "__main__":
     unittest.main()

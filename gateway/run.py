@@ -1158,6 +1158,10 @@ class GatewayRunner:
             "`/ops status` — Show Pablo Prime runtime and capability status",
             "`/ops verify [quick|full]` — Run production verification and write a signoff report",
             "`/ops canary <coding|research|fetch|browser|blocked|clarification|full>` — Run canaries and write a signoff report",
+            "`/ops openclaw-gateway status` — Show OpenClaw gateway launchd and port health",
+            "`/ops openclaw-gateway restart` — Preview a restart of the OpenClaw gateway service",
+            "`/ops browser status` — Show browser-control health and lane readiness",
+            "`/ops signoff latest` — Show the latest signoff artifact paths",
             "`/ops checkpoints` — Show recent rollback checkpoints",
             "`/ops rollback <checkpoint_id>` — Preview a rollback to a saved checkpoint",
             "`/route confirm <update_id> [target]` — Approve a reroute-required item",
@@ -1437,6 +1441,59 @@ class GatewayRunner:
                 f"Summary: `{paths.get('summary', '')}`\n"
                 f"JSON: `{paths.get('json', '')}`"
             )
+        if subcommand == "openclaw-gateway":
+            detail = parts[1].lower() if len(parts) > 1 else "status"
+            if detail == "status":
+                result = run_read_only(action_type="openclaw_gateway_status")
+                gateway = result.get("result", {})
+                service = gateway.get("service", {})
+                return (
+                    "🛰️ **OpenClaw gateway**\n\n"
+                    f"Installed: `{gateway.get('installed', False)}`\n"
+                    f"Running: `{service.get('running', False)}`\n"
+                    f"Port: `{gateway.get('port', '')}` listening `{gateway.get('port_listening', False)}`\n"
+                    f"Healthy: `{gateway.get('healthy', False)}`\n"
+                    f"LaunchAgent: `{gateway.get('launch_agent_path', '')}`"
+                )
+            if detail == "restart":
+                preview = preview_mutation(
+                    action_type="restart_service",
+                    payload_json=json.dumps({"name": "openclaw_gateway"}),
+                )
+                return (
+                    "⚠️ OpenClaw gateway restart preview ready.\n\n"
+                    f"{preview['preview'].get('summary', '')}\n\n"
+                    f"Job: `{preview['job_id']}`\n"
+                    f"To apply it, send `/run confirm {preview['job_id']}`."
+                )
+            return "Use `/ops openclaw-gateway status` or `/ops openclaw-gateway restart`."
+        if subcommand == "browser":
+            detail = parts[1].lower() if len(parts) > 1 else "status"
+            if detail != "status":
+                return "Use `/ops browser status`."
+            result = run_read_only(action_type="browser_status")
+            browser = result.get("result", {}).get("browser_control", {})
+            capabilities = result.get("result", {}).get("capabilities", {})
+            standard = capabilities.get("standard", {})
+            research = capabilities.get("research", {})
+            return (
+                "🌐 **Browser status**\n\n"
+                f"Control: healthy `{browser.get('healthy', False)}` | port `{browser.get('port', '')}` | listening `{browser.get('port_listening', False)}`\n"
+                f"Standard lane: browser `{standard.get('browser', False)}` | ready `{standard.get('browser_ready', False)}`\n"
+                f"Research lane: browser `{research.get('browser', False)}` | ready `{research.get('browser_ready', False)}`\n"
+                f"Endpoint: `{browser.get('url', '')}`"
+            )
+        if subcommand == "signoff":
+            detail = parts[1].lower() if len(parts) > 1 else "latest"
+            if detail != "latest":
+                return "Use `/ops signoff latest`."
+            result = run_read_only(action_type="signoff_latest")
+            signoff = result.get("result", {})
+            return (
+                "🧾 **Latest signoff**\n\n"
+                f"Summary: `{signoff.get('latest_summary_path', '')}`\n"
+                f"JSON: `{signoff.get('latest_report_path', '')}`"
+            )
         if subcommand == "checkpoints":
             result = run_read_only(action_type="checkpoint_status")
             rows = result.get("result", {}).get("checkpoints", [])
@@ -1461,7 +1518,11 @@ class GatewayRunner:
                 f"Job: `{preview['job_id']}`\n"
                 f"To apply it, send `/run confirm {preview['job_id']} CONFIRM DESTRUCTIVE CHANGE`."
             )
-        return "Use `/ops status`, `/ops verify [quick|full]`, `/ops canary <kind>`, `/ops checkpoints`, or `/ops rollback <checkpoint_id>`."
+        return (
+            "Use `/ops status`, `/ops verify [quick|full]`, `/ops canary <kind>`, "
+            "`/ops openclaw-gateway <status|restart>`, `/ops browser status`, "
+            "`/ops signoff latest`, `/ops checkpoints`, or `/ops rollback <checkpoint_id>`."
+        )
 
     async def _handle_route_command(self, event: MessageEvent) -> str:
         """Handle /route command - confirm or deny reroute-required inbox items."""
