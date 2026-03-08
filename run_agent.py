@@ -60,6 +60,64 @@ elif _project_env.exists():
 else:
     logger.info("No .env file found. Using system environment variables.")
 
+
+def _load_runtime_config() -> dict:
+    config_path = _hermes_home / "config.yaml"
+    if not config_path.exists():
+        return {}
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _env_override(key: str):
+    value = os.getenv(key)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped != "" else ""
+
+
+def _load_compression_runtime_settings() -> dict:
+    config = _load_runtime_config()
+    compression_cfg = config.get("compression", {}) if isinstance(config.get("compression"), dict) else {}
+
+    enabled_override = _env_override("CONTEXT_COMPRESSION_ENABLED")
+    threshold_override = _env_override("CONTEXT_COMPRESSION_THRESHOLD")
+    summary_model_override = _env_override("CONTEXT_COMPRESSION_MODEL")
+
+    enabled = compression_cfg.get("enabled", True)
+    if enabled_override is not None:
+        enabled = enabled_override.lower() in ("true", "1", "yes")
+
+    threshold = compression_cfg.get("threshold", 0.8)
+    if threshold_override is not None:
+        threshold = float(threshold_override)
+
+    summary_model = compression_cfg.get("summary_model", "google/gemini-3-flash-preview")
+    if summary_model_override is not None:
+        summary_model = summary_model_override or None
+
+    return {
+        "enabled": bool(enabled),
+        "threshold": float(threshold),
+        "summary_model": summary_model,
+    }
+
+
+def _load_output_cap(key: str, default: int) -> int:
+    raw = _env_override(key)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(256, value)
+
 # Point mini-swe-agent at ~/.hermes/ so it shares our config
 os.environ.setdefault("MSWEA_GLOBAL_CONFIG_DIR", str(_hermes_home))
 os.environ.setdefault("MSWEA_SILENT_STARTUP", "1")
@@ -242,7 +300,8 @@ class AIAgent:
         self.disabled_toolsets = disabled_toolsets
         
         # Model response configuration
-        self.max_tokens = max_tokens  # None = use model default
+        self.max_tokens = max_tokens if max_tokens is not None else _load_output_cap("HERMES_MAIN_MAX_OUTPUT_TOKENS", 4096)
+        self.summary_max_tokens = _load_output_cap("HERMES_SUMMARY_MAX_OUTPUT_TOKENS", 2048)
         self.reasoning_config = reasoning_config  # None = use default (xhigh for OpenRouter)
         self.prefill_messages = prefill_messages or []  # Prefilled conversation turns
         
@@ -526,9 +585,10 @@ class AIAgent:
         # Initialize context compressor for automatic context management
         # Compresses conversation when approaching model's context limit
         # Configuration via config.yaml (compression section) or environment variables
-        compression_threshold = float(os.getenv("CONTEXT_COMPRESSION_THRESHOLD", "0.85"))
-        compression_enabled = os.getenv("CONTEXT_COMPRESSION_ENABLED", "true").lower() in ("true", "1", "yes")
-        compression_summary_model = os.getenv("CONTEXT_COMPRESSION_MODEL") or None
+        compression_settings = _load_compression_runtime_settings()
+        compression_threshold = compression_settings["threshold"]
+        compression_enabled = compression_settings["enabled"]
+        compression_summary_model = compression_settings["summary_model"]
         
         self.context_compressor = ContextCompressor(
             model=self.model,
@@ -2696,8 +2756,8 @@ class AIAgent:
                     "model": self.model,
                     "messages": api_messages,
                 }
-                if self.max_tokens is not None:
-                    summary_kwargs.update(self._max_tokens_param(self.max_tokens))
+                if self.summary_max_tokens is not None:
+                    summary_kwargs.update(self._max_tokens_param(self.summary_max_tokens))
 
                 # Include provider routing preferences
                 provider_preferences = {}
@@ -2742,8 +2802,8 @@ class AIAgent:
                         "model": self.model,
                         "messages": api_messages,
                     }
-                    if self.max_tokens is not None:
-                        summary_kwargs["max_tokens"] = self.max_tokens
+                    if self.summary_max_tokens is not None:
+                        summary_kwargs.update(self._max_tokens_param(self.summary_max_tokens))
                     if summary_extra_body:
                         summary_kwargs["extra_body"] = summary_extra_body
 

@@ -14,6 +14,8 @@ Usage:
 """
 
 import asyncio
+import contextlib
+import json
 import logging
 import os
 import re
@@ -202,6 +204,7 @@ class GatewayRunner:
         # Event hook system
         from gateway.hooks import HookRegistry
         self.hooks = HookRegistry()
+        self._operator_inbox_push_task: Optional[asyncio.Task] = None
     
     def _flush_memories_before_reset(self, old_entry):
         """Prompt the agent to save memories/skills before an auto-reset.
@@ -457,6 +460,7 @@ class GatewayRunner:
         
         # Check if we're restarting after a /update command
         await self._send_update_notification()
+        self._operator_inbox_push_task = asyncio.create_task(self._run_operator_inbox_push_loop())
 
         logger.info("Press Ctrl+C to stop")
         
@@ -474,6 +478,12 @@ class GatewayRunner:
             except Exception as e:
                 logger.error("✗ %s disconnect error: %s", platform.value, e)
         
+        if self._operator_inbox_push_task:
+            self._operator_inbox_push_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._operator_inbox_push_task
+            self._operator_inbox_push_task = None
+
         self.adapters.clear()
         self._shutdown_event.set()
         
@@ -657,7 +667,8 @@ class GatewayRunner:
         
         # Emit command:* hook for any recognized slash command
         _known_commands = {"new", "reset", "help", "status", "stop", "model",
-                          "personality", "retry", "undo", "sethome", "set-home",
+                          "provider", "restart", "jobs", "inbox", "ops", "run", "task",
+                          "recall", "route", "personality", "retry", "undo", "sethome", "set-home",
                           "compress", "usage", "reload-mcp", "update"}
         if command and command in _known_commands:
             await self.hooks.emit(f"command:{command}", {
@@ -681,6 +692,33 @@ class GatewayRunner:
         
         if command == "model":
             return await self._handle_model_command(event)
+
+        if command == "provider":
+            return await self._handle_provider_command(event)
+
+        if command == "restart":
+            return await self._handle_restart_command(event)
+
+        if command == "jobs":
+            return await self._handle_jobs_command(event)
+
+        if command == "inbox":
+            return await self._handle_inbox_command(event)
+
+        if command == "ops":
+            return await self._handle_ops_command(event)
+
+        if command == "route":
+            return await self._handle_route_command(event)
+
+        if command == "run":
+            return await self._handle_run_command(event)
+
+        if command == "task":
+            return await self._handle_task_command(event)
+
+        if command == "recall":
+            return await self._handle_recall_command(event)
         
         if command == "personality":
             return await self._handle_personality_command(event)
@@ -1044,11 +1082,11 @@ class GatewayRunner:
         })
         
         if new_entry:
-            return "✨ Session reset! I've started fresh with no memory of our previous conversation."
+            return "✨ Session reset. Chat history is fresh again, but your standing memory and persisted runtime rules are still active."
         else:
             # No existing session, just create one
             self.session_store.get_or_create_session(source, force_new=True)
-            return "✨ New session started!"
+            return "✨ New session started. Standing memory and persisted runtime rules are still active."
     
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
@@ -1072,6 +1110,20 @@ class GatewayRunner:
             "",
             f"**Connected Platforms:** {', '.join(connected_platforms)}",
         ]
+
+        try:
+            from pablo_prime.runtime_admin import hermes_runtime_status
+
+            runtime = hermes_runtime_status()
+            lines.extend(
+                [
+                    "",
+                    f"**Model:** `{runtime.get('active_model', '')}`",
+                    f"**Provider:** `{runtime.get('provider', '')}`",
+                ]
+            )
+        except Exception:
+            pass
         
         return "\n".join(lines)
     
@@ -1092,11 +1144,27 @@ class GatewayRunner:
         """Handle /help command - list available commands."""
         lines = [
             "📖 **Hermes Commands**\n",
-            "`/new` — Start a new conversation",
-            "`/reset` — Reset conversation history",
-            "`/status` — Show session info",
+            "`/new` — Reset chat history, keep standing memory and runtime rules",
+            "`/reset` — Same as /new",
+            "`/status` — Show session, model, and runtime info",
             "`/stop` — Interrupt the running agent",
             "`/model [name]` — Show or change the model",
+            "`/provider [name]` — Show or change the provider",
+            "`/restart [service|all]` — Queue a supervised service restart",
+            "`/jobs` — Show recent operator jobs",
+            "`/inbox` — Show pending operator inbox updates",
+            "`/inbox ack <update_id>` — Acknowledge an inbox item",
+            "`/inbox answer <update_id> <answer>` — Answer a clarification and resume work",
+            "`/ops status` — Show Pablo Prime runtime and capability status",
+            "`/ops verify [quick|full]` — Run production verification and write a signoff report",
+            "`/ops canary <coding|research|fetch|browser|blocked|clarification|full>` — Run canaries and write a signoff report",
+            "`/ops checkpoints` — Show recent rollback checkpoints",
+            "`/ops rollback <checkpoint_id>` — Preview a rollback to a saved checkpoint",
+            "`/route confirm <update_id> [target]` — Approve a reroute-required item",
+            "`/route deny <update_id> [note]` — Deny a reroute-required item",
+            "`/run <command>` — Run a governed shell command (use `/run confirm <job_id> [phrase]` for mutations)",
+            "`/task <request>` — Create tracked substantive work",
+            "`/recall <request>` — Create a recall job for prior-session context",
             "`/personality [name]` — Set a personality",
             "`/retry` — Retry your last message",
             "`/undo` — Remove the last exchange",
@@ -1120,56 +1188,384 @@ class GatewayRunner:
     
     async def _handle_model_command(self, event: MessageEvent) -> str:
         """Handle /model command - show or change the current model."""
-        import yaml
-
         args = event.get_command_args().strip()
-        config_path = _hermes_home / 'config.yaml'
+        from pablo_prime.operator_runner import preview_mutation
+        from pablo_prime.runtime_admin import hermes_runtime_status
 
-        # Resolve current model the same way the agent init does:
-        # env vars first, then config.yaml always overrides.
-        current = os.getenv("HERMES_MODEL") or os.getenv("LLM_MODEL") or "anthropic/claude-opus-4.6"
-        try:
-            if config_path.exists():
-                with open(config_path) as f:
-                    cfg = yaml.safe_load(f) or {}
-                model_cfg = cfg.get("model", {})
-                if isinstance(model_cfg, str):
-                    current = model_cfg
-                elif isinstance(model_cfg, dict):
-                    current = model_cfg.get("default", current)
-        except Exception:
-            pass
+        runtime = hermes_runtime_status()
+        current = runtime.get("active_model", "") or "gpt-5.4"
+        current_provider = runtime.get("provider", "") or "openai-codex"
 
         if not args:
-            return f"🤖 **Current model:** `{current}`\n\nTo change: `/model provider/model-name`"
+            return f"🤖 **Current model:** `{current}`\n\nTo change: `/model gpt-5.4` or `/model openai-codex/gpt-5.4`"
 
-        if "/" not in args:
+        target_provider = current_provider
+        target_model = args
+        if "/" in args:
+            maybe_provider, maybe_model = args.split("/", 1)
+            if maybe_provider.strip() and maybe_model.strip():
+                target_provider = maybe_provider.strip()
+                target_model = maybe_model.strip()
+
+        preview = preview_mutation(
+            action_type="set_hermes_model",
+            payload_json=json.dumps({"model": target_model.strip(), "provider": target_provider.strip()}),
+        )
+        return (
+            f"🤖 Model change preview ready.\n\n"
+            f"{preview['preview'].get('summary', '')}\n\n"
+            f"Job: `{preview['job_id']}`\n"
+            f"To apply it, send `/run confirm {preview['job_id']}`."
+        )
+
+    async def _handle_provider_command(self, event: MessageEvent) -> str:
+        """Handle /provider command - show or change the current provider."""
+        from pablo_prime.operator_runner import preview_mutation
+        from pablo_prime.runtime_admin import hermes_runtime_status
+
+        args = event.get_command_args().strip()
+        runtime = hermes_runtime_status()
+        current = runtime.get("provider", "") or "openai-codex"
+        if not args:
+            return f"🤖 **Current provider:** `{current}`\n\nTo change: `/provider openai-codex`"
+
+        preview = preview_mutation(
+            action_type="set_hermes_provider",
+            payload_json=json.dumps({"provider": args.strip()}),
+        )
+        return (
+            f"🤖 Provider change preview ready.\n\n"
+            f"{preview['preview'].get('summary', '')}\n\n"
+            f"Job: `{preview['job_id']}`\n"
+            f"To apply it, send `/run confirm {preview['job_id']}`."
+        )
+
+    async def _handle_restart_command(self, event: MessageEvent) -> str:
+        """Handle /restart command - queue a supervised service restart."""
+        from pablo_prime.operator_runner import preview_mutation
+
+        raw = event.get_command_args().strip().lower()
+        if not raw:
+            raw = "hermes_gateway"
+        service_aliases = {
+            "hermes": "hermes_gateway",
+            "gateway": "hermes_gateway",
+            "paperclip-memory-sync": "paperclip_memory_sync",
+            "memory-sync": "paperclip_memory_sync",
+            "memory": "paperclip_memory_sync",
+            "openclaw": "openclaw_bridge",
+            "bridge": "openclaw_bridge",
+        }
+        normalized = service_aliases.get(raw, raw)
+        if normalized in {"all", "everything"}:
+            preview = preview_mutation(action_type="restart_all_services", payload_json="{}")
             return (
-                f"🤖 Invalid model format: `{args}`\n\n"
-                f"Use `provider/model-name` format, e.g.:\n"
-                f"• `anthropic/claude-sonnet-4`\n"
-                f"• `google/gemini-2.5-pro`\n"
-                f"• `openai/gpt-4o`"
+                f"🔁 Restart preview ready for all supervised services.\n\n"
+                f"{preview['preview'].get('summary', '')}\n\n"
+                f"Job: `{preview['job_id']}`\n"
+                f"To apply it, send `/run confirm {preview['job_id']}`."
             )
 
-        # Write to config.yaml (source of truth), same pattern as CLI save_config_value.
+        preview = preview_mutation(
+            action_type="restart_service",
+            payload_json=json.dumps({"name": normalized}),
+        )
+        return (
+            f"🔁 Restart preview ready for `{normalized}`.\n\n"
+            f"{preview['preview'].get('summary', '')}\n\n"
+            f"Job: `{preview['job_id']}`\n"
+            f"To apply it, send `/run confirm {preview['job_id']}`."
+        )
+
+    async def _handle_jobs_command(self, event: MessageEvent) -> str:
+        """Handle /jobs command - list recent operator jobs."""
+        from pablo_prime.operator_runner import job_history
+
+        rows = job_history(limit=8)
+        if not rows:
+            return "No recent operator jobs."
+        lines = ["🧾 **Recent operator jobs**", ""]
+        for row in rows:
+            lines.append(
+                f"• `{row.get('job_id', '')}` — `{row.get('action_type', '')}` — `{row.get('execution_state', '')}`"
+            )
+        return "\n".join(lines)
+
+    def _operator_scope_key(self) -> str:
+        allowed = os.getenv("TELEGRAM_ALLOWED_USERS", "").strip()
+        if allowed and "," not in allowed:
+            return f"telegram:{allowed}"
+        return "telegram:dm"
+
+    def _operator_home_chat_id(self) -> str:
+        home = self.config.get_home_channel(Platform.TELEGRAM)
+        if home and getattr(home, "chat_id", ""):
+            return str(home.chat_id)
+        return os.getenv("TELEGRAM_HOME_CHANNEL", "").strip()
+
+    def _format_inbox_update(self, row: dict) -> str:
+        update_id = str(row.get("update_id", "")).strip()
+        category = str(row.get("category", "")).strip()
+        summary = str(row.get("summary", "")).strip()
+        identifier = str(row.get("identifier", "")).strip()
+        lines = ["📬 Pablo Prime update", ""]
+        if identifier:
+            lines.append(f"Issue: `{identifier}`")
+        lines.append(f"Category: `{category}`")
+        lines.append(f"Update: `{update_id}`")
+        if summary:
+            lines.extend(["", summary])
+        route = row.get("reply_route", {})
+        if isinstance(route, dict):
+            route_kind = str(route.get("kind", "")).strip()
+            if route_kind == "paperclip_issue" and category == "clarification_required":
+                lines.extend(["", f"Reply: `/inbox answer {update_id} <your answer>`"])
+            elif route_kind == "paperclip_reroute":
+                lines.extend(
+                    [
+                        "",
+                        f"Approve: `/route confirm {update_id}`",
+                        f"Deny: `/route deny {update_id}`",
+                    ]
+                )
+        return "\n".join(lines)
+
+    async def _run_operator_inbox_push_loop(self) -> None:
+        from pablo_prime.operator_inbox import list_pushable_inbox_updates, mark_inbox_update_pushed
+
+        while self._running:
+            try:
+                telegram = self.adapters.get(Platform.TELEGRAM)
+                chat_id = self._operator_home_chat_id()
+                if telegram and chat_id:
+                    for row in list_pushable_inbox_updates(scope_key=self._operator_scope_key(), limit=10):
+                        result = await telegram.send(chat_id=chat_id, content=self._format_inbox_update(row))
+                        if result.success:
+                            mark_inbox_update_pushed(
+                                str(row.get("update_id", "")).strip(),
+                                scope_key=self._operator_scope_key(),
+                            )
+                        else:
+                            logger.warning(
+                                "Operator inbox push failed for %s: %s",
+                                str(row.get("update_id", "")).strip(),
+                                getattr(result, "error", "unknown telegram send failure"),
+                            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Operator inbox push loop error: %s", exc)
+            await asyncio.sleep(5)
+
+    async def _handle_inbox_command(self, event: MessageEvent) -> str:
+        """Handle /inbox command - list pending operator inbox updates."""
+        from pablo_prime.operator_inbox import acknowledge_inbox_update, answer_inbox_clarification, list_inbox_updates
+
+        args = event.get_command_args().strip()
+        if args.lower().startswith("ack "):
+            update_id = args.split(None, 1)[1].strip()
+            acknowledged = acknowledge_inbox_update(update_id, scope_key=self._operator_scope_key())
+            return f"✅ Acknowledged inbox update `{acknowledged.get('update_id', '')}`."
+        if args.lower().startswith("answer "):
+            parts = args.split(None, 2)
+            if len(parts) < 3:
+                return "Use `/inbox answer <update_id> <answer>`."
+            update_id = parts[1].strip()
+            answer = parts[2].strip()
+            answered = answer_inbox_clarification(update_id, answer=answer, scope_key=self._operator_scope_key())
+            return f"✅ Answered inbox update `{answered.get('update_id', '')}`."
+
+        rows = list_inbox_updates(limit=8, scope_key=self._operator_scope_key())
+        if not rows:
+            return "📬 No pending inbox updates."
+        lines = ["📬 **Operator inbox**", ""]
+        for row in rows:
+            lines.append(
+                f"• `{row.get('update_id', '')}` — `{row.get('category', '')}` — {row.get('summary', '')}"
+            )
+        return "\n".join(lines)
+
+    async def _handle_ops_command(self, event: MessageEvent) -> str:
+        """Handle /ops command - compact Pablo Prime operator surface."""
+        from pablo_prime.operator_runner import preview_mutation, run_read_only
+
+        args = event.get_command_args().strip()
+        if not args or args.lower() == "status":
+            result = run_read_only(action_type="runtime_status")
+            status = result.get("result", {})
+            openclaw = status.get("openclaw", {})
+            capabilities = openclaw.get("capabilities", {})
+            standard = capabilities.get("standard", {})
+            research = capabilities.get("research", {})
+            latest_signoff = str(status.get("signoff", {}).get("latest_summary_path", "")).strip()
+            lines = [
+                "🛠️ **Pablo Prime ops**",
+                "",
+                f"Standard: `{standard.get('model', '')}` | search `{standard.get('search', False)}` | fetch `{standard.get('fetch', False)}` | browser `{standard.get('browser', False)}`",
+                f"Research: `{research.get('model', '')}` | search `{research.get('search', False)}` | fetch `{research.get('fetch', False)}` | browser `{research.get('browser', False)}`",
+                f"Pending approvals: `{status.get('paperclip', {}).get('pending_approvals', 0)}`",
+            ]
+            if latest_signoff:
+                lines.append(f"Latest signoff: `{latest_signoff}`")
+            return "\n".join(lines)
+
+        parts = args.split()
+        subcommand = parts[0].lower()
+        if subcommand == "verify":
+            level = parts[1].lower() if len(parts) > 1 else "quick"
+            result = run_read_only(
+                action_type="production_signoff_verify",
+                payload_json=json.dumps({"level": level}),
+            )
+            report = result.get("result", {})
+            paths = report.get("report_paths", {})
+            return (
+                f"✅ Verify `{level}` finished: `{report.get('success', False)}`.\n\n"
+                f"Summary: `{paths.get('summary', '')}`\n"
+                f"JSON: `{paths.get('json', '')}`"
+            )
+        if subcommand == "canary":
+            kind = parts[1].lower() if len(parts) > 1 else "full"
+            result = run_read_only(
+                action_type="production_signoff_canary",
+                payload_json=json.dumps({"kind": kind}),
+            )
+            report = result.get("result", {})
+            paths = report.get("report_paths", {})
+            return (
+                f"✅ Canary `{kind}` finished: `{report.get('success', False)}`.\n\n"
+                f"Summary: `{paths.get('summary', '')}`\n"
+                f"JSON: `{paths.get('json', '')}`"
+            )
+        if subcommand == "checkpoints":
+            result = run_read_only(action_type="checkpoint_status")
+            rows = result.get("result", {}).get("checkpoints", [])
+            if not rows:
+                return "No checkpoints recorded."
+            lines = ["🧷 **Checkpoints**", ""]
+            for row in rows[-8:]:
+                lines.append(
+                    f"• `{row.get('checkpoint_id', '')}` — `{row.get('repo_root', '')}` — `{str(row.get('head_sha', ''))[:12]}`"
+                )
+            return "\n".join(lines)
+        if subcommand == "rollback":
+            if len(parts) < 2:
+                return "Use `/ops rollback <checkpoint_id>`."
+            preview = preview_mutation(
+                action_type="rollback_checkpoint",
+                payload_json=json.dumps({"checkpoint_id": parts[1].strip()}),
+            )
+            return (
+                f"⚠️ Rollback preview ready.\n\n"
+                f"{preview['preview'].get('summary', '')}\n\n"
+                f"Job: `{preview['job_id']}`\n"
+                f"To apply it, send `/run confirm {preview['job_id']} CONFIRM DESTRUCTIVE CHANGE`."
+            )
+        return "Use `/ops status`, `/ops verify [quick|full]`, `/ops canary <kind>`, `/ops checkpoints`, or `/ops rollback <checkpoint_id>`."
+
+    async def _handle_route_command(self, event: MessageEvent) -> str:
+        """Handle /route command - confirm or deny reroute-required inbox items."""
+        from pablo_prime.operator_inbox import confirm_inbox_reroute, deny_inbox_reroute
+
+        args = event.get_command_args().strip()
+        if args.lower().startswith("confirm "):
+            parts = args.split(None, 2)
+            update_id = parts[1].strip() if len(parts) > 1 else ""
+            target = parts[2].strip() if len(parts) > 2 else ""
+            if not update_id:
+                return "Use `/route confirm <update_id> [target]`."
+            routed = confirm_inbox_reroute(update_id, target=target, scope_key=self._operator_scope_key())
+            return (
+                f"✅ Confirmed reroute for `{routed.get('identifier', routed.get('issue_id', 'issue'))}`"
+                f" to `{routed.get('target_agent_name', routed.get('target_agent_id', 'target'))}`."
+            )
+        if args.lower().startswith("deny "):
+            parts = args.split(None, 2)
+            update_id = parts[1].strip() if len(parts) > 1 else ""
+            note = parts[2].strip() if len(parts) > 2 else ""
+            if not update_id:
+                return "Use `/route deny <update_id> [note]`."
+            routed = deny_inbox_reroute(update_id, note=note, scope_key=self._operator_scope_key())
+            return f"✅ Denied reroute for `{routed.get('identifier', routed.get('issue_id', 'issue'))}`."
+        return "Use `/route confirm <update_id> [target]` or `/route deny <update_id> [note]`."
+
+    async def _handle_run_command(self, event: MessageEvent) -> str:
+        """Handle /run command - governed shell access."""
+        from pablo_prime.operator_runner import confirm_mutation, preview_mutation, run_read_only
+
+        args = event.get_command_args().strip()
+        if not args:
+            return "Use `/run <command>` for read-only commands, or `/run confirm <job_id> [confirmation phrase]` to confirm a queued mutation."
+
+        if args.lower().startswith("confirm "):
+            parts = args.split(None, 2)
+            if len(parts) < 2 or not parts[1].strip():
+                return "Use `/run confirm <job_id> [confirmation phrase]`."
+            job_id = parts[1].strip()
+            confirmation_text = parts[2].strip() if len(parts) > 2 else ""
+            queued = confirm_mutation(job_id, confirmed=True, confirmation_text=confirmation_text)
+            return f"✅ Confirmed operator job `{queued['job_id']}`. Check `/jobs` or `/inbox` for completion."
+
         try:
-            user_config = {}
-            if config_path.exists():
-                with open(config_path) as f:
-                    user_config = yaml.safe_load(f) or {}
-            if "model" not in user_config or not isinstance(user_config["model"], dict):
-                user_config["model"] = {}
-            user_config["model"]["default"] = args
-            with open(config_path, 'w') as f:
-                yaml.dump(user_config, f, default_flow_style=False, sort_keys=False)
-        except Exception as e:
-            return f"⚠️ Failed to save model change: {e}"
+            result = run_read_only(
+                action_type="shell_read_only",
+                payload_json=json.dumps({"command": args, "cwd": os.getenv("MESSAGING_CWD", str(Path.home()))}),
+            )
+            output = result.get("result", {})
+            stdout = str(output.get("stdout", "")).strip()
+            stderr = str(output.get("stderr", "")).strip()
+            body = stdout or stderr or "(no output)"
+            if len(body) > 3000:
+                body = body[:2997] + "..."
+            return f"💻 Read-only command complete.\n\nJob: `{result['job_id']}`\n\n```\n{body}\n```"
+        except Exception:
+            preview = preview_mutation(
+                action_type="shell_mutation",
+                payload_json=json.dumps({"command": args, "cwd": os.getenv("MESSAGING_CWD", str(Path.home()))}),
+            )
+            preview_text = str(preview.get("preview", {}).get("summary", "")).strip() or "Mutating command preview ready."
+            return (
+                f"⚠️ Mutation preview ready.\n\n{preview_text}\n\n"
+                f"Job: `{preview['job_id']}`\n"
+                f"To run it, send `/run confirm {preview['job_id']}`."
+            )
 
-        # Also set env var so code reading it before the next agent init sees the update.
-        os.environ["HERMES_MODEL"] = args
+    async def _handle_task_command(self, event: MessageEvent) -> str:
+        """Handle /task command - create tracked substantive work."""
+        from pablo_prime.paperclip_ops import PaperclipOperator
+        from pablo_prime.paperclip_sync import PaperclipSyncService
+        from pablo_prime.runtime_env import load_paperclip_runtime_config
 
-        return f"🤖 Model changed to `{args}`\n_(takes effect on next message)_"
+        args = event.get_command_args().strip()
+        if not args:
+            return "Use `/task <request>` to create tracked substantive work."
+        runtime = load_paperclip_runtime_config()
+        operator = PaperclipOperator(runtime=runtime, sync_service=PaperclipSyncService(runtime))
+        title = args.splitlines()[0].strip()[:100] or "Pablo Prime task"
+        created = operator.create_intake(title=title, request=args)
+        return f"🗂️ Created tracked work `{created.get('identifier', '')}`.\n\nPlanner will take it from here."
+
+    async def _handle_recall_command(self, event: MessageEvent) -> str:
+        """Handle /recall command - create a recall job."""
+        from pablo_prime.paperclip_ops import PaperclipOperator
+        from pablo_prime.paperclip_sync import PaperclipSyncService
+        from pablo_prime.runtime_env import load_paperclip_runtime_config
+
+        args = event.get_command_args().strip()
+        if not args:
+            return "Use `/recall <what to recover>` to create a prior-session recall job."
+        runtime = load_paperclip_runtime_config()
+        operator = PaperclipOperator(runtime=runtime, sync_service=PaperclipSyncService(runtime))
+        title = args.splitlines()[0].strip()[:100] or "Session recall"
+        created = operator.create_micro_op(
+            title=title,
+            request=args,
+            source_session_key=self.session_store._generate_session_key(event.source),
+            intent_category="session_recall",
+            bounded_scope="recover prior-session context and summarize only what matters",
+            escalation_policy="escalate_to_planner_only_if_deeper_decomposition_is_required",
+        )
+        return f"🧠 Created recall job `{created.get('identifier', '')}`.\n\nCheck `/inbox` for the result."
     
     async def _handle_personality_command(self, event: MessageEvent) -> str:
         """Handle /personality command - list or set a personality."""
@@ -1288,18 +1684,11 @@ class GatewayRunner:
         
         env_key = f"{platform_name.upper()}_HOME_CHANNEL"
         
-        # Save to config.yaml
+        # Save to .env so the gateway config, /sethome, and restarts all share one source of truth.
         try:
-            import yaml
-            config_path = _hermes_home / 'config.yaml'
-            user_config = {}
-            if config_path.exists():
-                with open(config_path) as f:
-                    user_config = yaml.safe_load(f) or {}
-            user_config[env_key] = chat_id
-            with open(config_path, 'w') as f:
-                yaml.dump(user_config, f, default_flow_style=False)
-            # Also set in the current environment so it takes effect immediately
+            from hermes_cli.config import save_env_value
+
+            save_env_value(env_key, str(chat_id))
             os.environ[env_key] = str(chat_id)
         except Exception as e:
             return f"Failed to save home channel: {e}"
@@ -1786,7 +2175,8 @@ class GatewayRunner:
         history: List[Dict[str, Any]],
         source: SessionSource,
         session_id: str,
-        session_key: str = None
+        session_key: str = None,
+        allow_fallback_retry: bool = True,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -1802,6 +2192,45 @@ class GatewayRunner:
         """
         from run_agent import AIAgent
         import queue
+
+        def _response_text(payload: Dict[str, Any]) -> str:
+            return str(payload.get("final_response") or payload.get("error") or "").strip()
+
+        def _should_trigger_control_plane_fallback(payload: Dict[str, Any]) -> bool:
+            text = _response_text(payload).lower()
+            return any(
+                marker in text
+                for marker in (
+                    "usage_limit_reached",
+                    "error code: 429",
+                    "provider authentication failed",
+                    "rate limit",
+                    "quota",
+                )
+            )
+
+        def _apply_control_plane_fallback() -> bool:
+            fallback_provider = os.getenv("PABLO_OPERATOR_FALLBACK_PROVIDER", "openrouter").strip() or "openrouter"
+            fallback_model = os.getenv("PABLO_OPERATOR_FALLBACK_MODEL", "moonshotai/kimi-k2.5").strip() or "moonshotai/kimi-k2.5"
+            try:
+                from pablo_prime.operator_inbox import publish_inbox_update
+                from pablo_prime.runtime_admin import hermes_set_model, hermes_set_provider
+
+                hermes_set_provider(fallback_provider)
+                hermes_set_model(fallback_model, provider=fallback_provider)
+                publish_inbox_update(
+                    source="gateway",
+                    category="degraded_on_fallback",
+                    summary=(
+                        f"Primary provider became unavailable; Hermes switched to "
+                        f"{fallback_provider}/{fallback_model} for control-plane continuity."
+                    ),
+                    details={"provider": fallback_provider, "model": fallback_model},
+                )
+                return True
+            except Exception as exc:
+                logger.error("Automatic control-plane fallback failed: %s", exc)
+                return False
         
         # Determine toolset based on platform.
         # Check config.yaml for per-platform overrides, fallback to hardcoded defaults.
@@ -1938,8 +2367,9 @@ class GatewayRunner:
             
             progress_queue.put(msg)
         
-        # Background task to send progress messages
-        # Accumulates tool lines into a single message that gets edited
+        # Background task to send progress messages.
+        # In "new" mode we only keep the latest step visible so Telegram does
+        # not turn into a cumulative tool log.
         async def send_progress_messages():
             if not progress_queue:
                 return
@@ -1955,7 +2385,10 @@ class GatewayRunner:
             while True:
                 try:
                     msg = progress_queue.get_nowait()
-                    progress_lines.append(msg)
+                    if progress_mode == "new":
+                        progress_lines = [msg]
+                    else:
+                        progress_lines.append(msg)
 
                     if can_edit and progress_msg_id is not None:
                         # Try to edit the existing progress message
@@ -1992,7 +2425,10 @@ class GatewayRunner:
                     while not progress_queue.empty():
                         try:
                             msg = progress_queue.get_nowait()
-                            progress_lines.append(msg)
+                            if progress_mode == "new":
+                                progress_lines = [msg]
+                            else:
+                                progress_lines.append(msg)
                         except Exception:
                             break
                     # Final edit with all remaining tools (only if editing works)
@@ -2306,7 +2742,8 @@ class GatewayRunner:
                     history=updated_history,
                     source=source,
                     session_id=session_id,
-                    session_key=session_key
+                    session_key=session_key,
+                    allow_fallback_retry=allow_fallback_retry,
                 )
         finally:
             # Stop progress sender and interrupt monitor
@@ -2327,6 +2764,23 @@ class GatewayRunner:
                     except asyncio.CancelledError:
                         pass
         
+        if (
+            allow_fallback_retry
+            and source.platform == Platform.TELEGRAM
+            and _should_trigger_control_plane_fallback(response)
+            and _apply_control_plane_fallback()
+        ):
+            logger.warning("Retrying Telegram turn after automatic control-plane fallback")
+            return await self._run_agent(
+                message=message,
+                context_prompt=context_prompt,
+                history=history,
+                source=source,
+                session_id=session_id,
+                session_key=session_key,
+                allow_fallback_retry=False,
+            )
+
         return response
 
 
@@ -2436,23 +2890,26 @@ async def start_gateway(config: Optional[GatewayConfig] = None) -> bool:
     write_pid_file()
     atexit.register(remove_pid_file)
     
-    # Start background cron ticker so scheduled jobs fire automatically
+    cron_enabled = os.getenv("HERMES_GATEWAY_ENABLE_CRON", "false").strip().lower() in {"1", "true", "yes", "on"}
     cron_stop = threading.Event()
-    cron_thread = threading.Thread(
-        target=_start_cron_ticker,
-        args=(cron_stop,),
-        kwargs={"adapters": runner.adapters},
-        daemon=True,
-        name="cron-ticker",
-    )
-    cron_thread.start()
+    cron_thread = None
+    if cron_enabled:
+        cron_thread = threading.Thread(
+            target=_start_cron_ticker,
+            args=(cron_stop,),
+            kwargs={"adapters": runner.adapters},
+            daemon=True,
+            name="cron-ticker",
+        )
+        cron_thread.start()
     
     # Wait for shutdown
     await runner.wait_for_shutdown()
     
     # Stop cron ticker cleanly
     cron_stop.set()
-    cron_thread.join(timeout=5)
+    if cron_thread is not None:
+        cron_thread.join(timeout=5)
 
     # Close MCP server connections
     try:

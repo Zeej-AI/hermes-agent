@@ -7,13 +7,15 @@ are made.
 
 import json
 import re
+import tempfile
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pytest
 
-from run_agent import AIAgent
+from run_agent import AIAgent, _load_compression_runtime_settings
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS
 
 
@@ -196,6 +198,38 @@ class TestExtractReasoning:
         )
         result = agent._extract_reasoning(msg)
         assert result == "same text"
+
+
+class TestRuntimeGuardrails:
+    def test_agent_uses_default_output_caps(self):
+        with (
+            patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("run_agent.check_toolset_requirements", return_value={}),
+            patch("run_agent.OpenAI"),
+            patch.dict("os.environ", {}, clear=False),
+        ):
+            agent = AIAgent(
+                api_key="test-key-1234567890",
+                quiet_mode=True,
+                skip_context_files=True,
+                skip_memory=True,
+            )
+        assert agent.max_tokens == 4096
+        assert agent.summary_max_tokens == 2048
+
+    def test_compression_settings_follow_config_yaml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / ".hermes"
+            hermes_home.mkdir(parents=True, exist_ok=True)
+            (hermes_home / "config.yaml").write_text(
+                "compression:\n  enabled: true\n  threshold: 0.8\n  summary_model: google/gemini-3-flash-preview\n",
+                encoding="utf-8",
+            )
+            with patch("run_agent._hermes_home", hermes_home), patch.dict("os.environ", {}, clear=False):
+                settings = _load_compression_runtime_settings()
+        assert settings["enabled"] is True
+        assert settings["threshold"] == 0.8
+        assert settings["summary_model"] == "google/gemini-3-flash-preview"
 
 
 class TestCleanSessionContent:

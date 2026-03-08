@@ -76,9 +76,11 @@ MEMORY_GUIDANCE = (
 )
 
 SESSION_SEARCH_GUIDANCE = (
-    "When the user references something from a past conversation or you suspect "
-    "relevant prior context exists, use session_search to recall it before asking "
-    "them to repeat themselves."
+    "Use session_search for quick, curated recall from prior conversations. "
+    "If the user is asking you to reconstruct another session, inspect raw prior-chat "
+    "detail, or act on something discussed in a different session and a dedicated async "
+    "workflow exists for that, prefer that workflow instead of relying on session_search "
+    "and asking them to repeat themselves."
 )
 
 SKILLS_GUIDANCE = (

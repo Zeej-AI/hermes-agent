@@ -5,12 +5,19 @@ session search, web extraction, vision analysis, browser vision) picks up
 the best available backend without duplicating fallback logic.
 
 Resolution order for text tasks:
-  1. OpenRouter  (OPENROUTER_API_KEY)
-  2. Nous Portal (~/.hermes/auth.json active provider)
-  3. Custom endpoint (OPENAI_BASE_URL + OPENAI_API_KEY)
-  4. Codex OAuth (Responses API via chatgpt.com with gpt-5.3-codex,
-     wrapped to look like a chat.completions client)
-  5. None
+  - When Hermes is using Codex/OpenAI as the runtime provider:
+    1. Codex OAuth
+    2. OpenRouter
+    3. Nous Portal
+    4. Custom endpoint
+    5. None
+  - Otherwise:
+    1. OpenRouter  (OPENROUTER_API_KEY)
+    2. Nous Portal (~/.hermes/auth.json active provider)
+    3. Custom endpoint (OPENAI_BASE_URL + OPENAI_API_KEY)
+    4. Codex OAuth (Responses API via chatgpt.com with gpt-5.3-codex,
+       wrapped to look like a chat.completions client)
+    5. None
 
 Resolution order for vision/multimodal tasks:
   1. OpenRouter
@@ -56,6 +63,43 @@ _AUTH_JSON_PATH = Path.home() / ".hermes" / "auth.json"
 # OAuth token can access) with a fast model for auxiliary tasks.
 _CODEX_AUX_MODEL = "gpt-5.3-codex"
 _CODEX_AUX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+def _load_model_config() -> Dict[str, Any]:
+    try:
+        from hermes_cli.config import load_config
+        config = load_config()
+    except Exception as exc:
+        logger.debug("Could not load Hermes config for auxiliary resolution: %s", exc)
+        return {}
+    model_cfg = config.get("model")
+    if isinstance(model_cfg, dict):
+        return dict(model_cfg)
+    if isinstance(model_cfg, str) and model_cfg.strip():
+        return {"default": model_cfg.strip()}
+    return {}
+
+
+def _active_runtime_provider() -> str:
+    env_provider = os.getenv("HERMES_INFERENCE_PROVIDER", "").strip().lower()
+    if env_provider:
+        return env_provider
+
+    model_cfg = _load_model_config()
+    config_provider = str(model_cfg.get("provider", "")).strip().lower()
+    if config_provider and config_provider != "auto":
+        return config_provider
+
+    try:
+        auth_data = json.loads(_AUTH_JSON_PATH.read_text()) if _AUTH_JSON_PATH.is_file() else {}
+    except Exception as exc:
+        logger.debug("Could not read Hermes auth for auxiliary routing: %s", exc)
+        auth_data = {}
+
+    active_provider = str(auth_data.get("active_provider", "")).strip().lower()
+    if active_provider:
+        return active_provider
+    return "openrouter"
 
 
 # ── Codex Responses → chat.completions adapter ─────────────────────────────
@@ -289,6 +333,41 @@ def get_text_auxiliary_client() -> Tuple[Optional[OpenAI], Optional[str]]:
 
     Falls through OpenRouter -> Nous Portal -> custom endpoint -> Codex OAuth -> (None, None).
     """
+    global auxiliary_is_nous
+    runtime_provider = _active_runtime_provider()
+
+    if runtime_provider == "openai-codex":
+        codex_token = _read_codex_access_token()
+        if codex_token:
+            logger.debug("Auxiliary text client: Codex OAuth (%s via Responses API)", _CODEX_AUX_MODEL)
+            real_client = OpenAI(api_key=codex_token, base_url=_CODEX_AUX_BASE_URL)
+            return CodexAuxiliaryClient(real_client, _CODEX_AUX_MODEL), _CODEX_AUX_MODEL
+
+        or_key = os.getenv("OPENROUTER_API_KEY")
+        if or_key:
+            logger.debug("Auxiliary text client: OpenRouter fallback")
+            return OpenAI(api_key=or_key, base_url=OPENROUTER_BASE_URL,
+                           default_headers=_OR_HEADERS), _OPENROUTER_MODEL
+
+        nous = _read_nous_auth()
+        if nous:
+            auxiliary_is_nous = True
+            logger.debug("Auxiliary text client: Nous Portal fallback")
+            return (
+                OpenAI(api_key=_nous_api_key(nous), base_url=_nous_base_url()),
+                _NOUS_MODEL,
+            )
+
+        custom_base = os.getenv("OPENAI_BASE_URL")
+        custom_key = os.getenv("OPENAI_API_KEY")
+        if custom_base and custom_key:
+            model = os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
+            logger.debug("Auxiliary text client: custom endpoint fallback (%s)", model)
+            return OpenAI(api_key=custom_key, base_url=custom_base), model
+
+        logger.debug("Auxiliary text client: none available")
+        return None, None
+
     # 1. OpenRouter
     or_key = os.getenv("OPENROUTER_API_KEY")
     if or_key:
@@ -299,7 +378,6 @@ def get_text_auxiliary_client() -> Tuple[Optional[OpenAI], Optional[str]]:
     # 2. Nous Portal
     nous = _read_nous_auth()
     if nous:
-        global auxiliary_is_nous
         auxiliary_is_nous = True
         logger.debug("Auxiliary text client: Nous Portal")
         return (

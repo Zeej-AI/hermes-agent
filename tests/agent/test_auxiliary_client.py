@@ -23,6 +23,7 @@ def _clean_env(monkeypatch):
         "OPENAI_MODEL", "LLM_MODEL", "NOUS_INFERENCE_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("agent.auxiliary_client._active_runtime_provider", lambda: "openrouter")
 
 
 @pytest.fixture
@@ -111,6 +112,17 @@ class TestGetTextAuxiliaryClient:
         mock_openai.assert_called_once()
         call_kwargs = mock_openai.call_args
         assert call_kwargs.kwargs["api_key"] == "or-key"
+
+    def test_codex_takes_priority_when_runtime_provider_is_codex(self, monkeypatch, codex_auth_dir):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        monkeypatch.setattr("agent.auxiliary_client._active_runtime_provider", lambda: "openai-codex")
+        with patch("agent.auxiliary_client.OpenAI") as mock_openai:
+            client, model = get_text_auxiliary_client()
+        assert model == "gpt-5.3-codex"
+        from agent.auxiliary_client import CodexAuxiliaryClient
+        assert isinstance(client, CodexAuxiliaryClient)
+        call_kwargs = mock_openai.call_args
+        assert "chatgpt.com/backend-api/codex" in call_kwargs.kwargs["base_url"]
 
     def test_nous_takes_priority_over_codex(self, monkeypatch, codex_auth_dir):
         with patch("agent.auxiliary_client._read_nous_auth") as mock_nous, \
