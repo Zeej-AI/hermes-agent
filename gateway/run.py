@@ -150,6 +150,115 @@ def _resolve_runtime_agent_kwargs() -> dict:
     }
 
 
+_FORCED_ROUTE_PREFIXES = {
+    "quick:": "direct_inline",
+    "research:": "planner_research",
+    "automate:": "planner_execution",
+    "recall:": "micro_op",
+}
+_RECALL_ROUTE_RE = re.compile(
+    r"\b(recall|remember|previous session|last session|transcript|conversation history|what did we decide)\b",
+    re.IGNORECASE,
+)
+_ADMIN_ACTION_RE = re.compile(
+    r"\b(restart|stop|start|install|patch|change|update|reconfigure|rollback|repair|fix)\b",
+    re.IGNORECASE,
+)
+_ADMIN_TARGET_RE = re.compile(
+    r"\b(service|gateway|bridge|launchd|plist|config|runtime|daemon|agent|environment|env var|permission)\b",
+    re.IGNORECASE,
+)
+_AUTOMATION_ROUTE_RE = re.compile(
+    r"\b(automate|monitor|watch|track|notify me|alert me|daily|weekly|schedule|canary|signoff|browser automation|click|log in|login|scrape|crawl|write a file|write an artifact|save the results)\b",
+    re.IGNORECASE,
+)
+_RESEARCH_ROUTE_RE = re.compile(
+    r"\b(research|investigate|deep dive|compare|evaluate|survey|compile|gather|source-backed|with sources|thorough)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_route_prefix(text: str) -> tuple[str, str]:
+    clean = text.strip()
+    lowered = clean.casefold()
+    for prefix, route_kind in _FORCED_ROUTE_PREFIXES.items():
+        if lowered.startswith(prefix):
+            return route_kind, clean[len(prefix) :].strip()
+    return "", clean
+
+
+def _build_route_title(route_kind: str, text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", text.strip()).strip(" -")
+    if cleaned.endswith((".", "?", "!")):
+        cleaned = cleaned[:-1].strip()
+    if len(cleaned) > 72:
+        cleaned = cleaned[:69].rsplit(" ", 1)[0].strip() + "..."
+    prefix = {
+        "planner_research": "[Telegram Research]",
+        "planner_execution": "[Telegram Execution]",
+        "admin_intake": "[Telegram Admin]",
+        "micro_op": "[Telegram Recall]",
+    }.get(route_kind, "[Telegram]")
+    return f"{prefix} {cleaned or 'Follow-up'}"
+
+
+def _classify_telegram_route(text: str) -> dict[str, str] | None:
+    forced_kind, clean = _strip_route_prefix(text)
+    if not clean:
+        return None
+    if forced_kind == "direct_inline":
+        return None
+
+    route_kind = forced_kind
+    force_reason = ""
+    if route_kind:
+        force_reason = f"forced by `{text.strip().split(None, 1)[0]}` prefix"
+        if route_kind == "planner_execution" and _ADMIN_ACTION_RE.search(clean) and _ADMIN_TARGET_RE.search(clean):
+            route_kind = "admin_intake"
+    elif _RECALL_ROUTE_RE.search(clean):
+        route_kind = "micro_op"
+    elif _ADMIN_ACTION_RE.search(clean) and _ADMIN_TARGET_RE.search(clean):
+        route_kind = "admin_intake"
+    elif _AUTOMATION_ROUTE_RE.search(clean):
+        route_kind = "planner_execution"
+    elif _RESEARCH_ROUTE_RE.search(clean):
+        route_kind = "planner_research"
+    else:
+        return None
+
+    route_meta = {
+        "planner_research": {
+            "lane": "Planner -> Research",
+            "rationale": "this looks like substantive research that is better tracked, sourced, and follow-upable than a quick inline reply",
+            "expected_output": "a tracked research item with a source-backed summary or follow-on execution brief",
+        },
+        "planner_execution": {
+            "lane": "Planner -> Execution",
+            "rationale": "this looks like substantive execution or automation work that should go through Planner and OpenClaw rather than a one-shot Telegram answer",
+            "expected_output": "a tracked execution item with a concrete result, artifact, or verified completion note",
+        },
+        "admin_intake": {
+            "lane": "Planner -> Admin Runner",
+            "rationale": "this looks like a runtime or service operation that should stay inside the governed admin lane",
+            "expected_output": "a tracked admin item with preview/confirm governance and verification",
+        },
+        "micro_op": {
+            "lane": "Micro-Operator",
+            "rationale": "this looks like bounded recall or a small scoped follow-up that does not need the full planner path",
+            "expected_output": "a bounded micro-op result or a recommendation to escalate deeper",
+        },
+    }[route_kind]
+    return {
+        "route_kind": route_kind,
+        "request_text": clean,
+        "title": _build_route_title(route_kind, clean),
+        "lane": route_meta["lane"],
+        "rationale": route_meta["rationale"],
+        "expected_output": route_meta["expected_output"],
+        "force_reason": force_reason,
+    }
+
+
 class GatewayRunner:
     """
     Main gateway controller.
@@ -743,6 +852,10 @@ class GatewayRunner:
 
         if command == "update":
             return await self._handle_update_command(event)
+
+        routed = self._maybe_prepare_depth_route(event)
+        if routed:
+            return routed
         
         # Skill slash commands: /skill-name loads the skill and sends to agent
         if command:
@@ -1033,6 +1146,48 @@ class GatewayRunner:
         finally:
             # Clear session env
             self._clear_session_env()
+
+    def _maybe_prepare_depth_route(self, event: MessageEvent) -> Optional[str]:
+        if event.source.platform != Platform.TELEGRAM:
+            return None
+        proposal = _classify_telegram_route(event.text or "")
+        if not proposal:
+            return None
+
+        from pablo_prime.operator_inbox import create_gateway_route_proposal
+
+        source = event.source
+        session_key = build_session_key(source)
+        session_entry = getattr(self.session_store, "_entries", {}).get(session_key)
+        created = create_gateway_route_proposal(
+            request_text=proposal["request_text"],
+            route_kind=proposal["route_kind"],
+            title=proposal["title"],
+            rationale=proposal["rationale"],
+            expected_output=proposal["expected_output"],
+            force_reason=proposal.get("force_reason", ""),
+            source_session_key=session_key,
+            source_session_id=getattr(session_entry, "session_id", ""),
+            scope_key=self._operator_scope_key(),
+        )
+        lines = [
+            "🔀 This looks like deeper work than a quick inline Telegram reply.",
+            "",
+            f"Recommended lane: `{proposal['lane']}`",
+            f"Why: {proposal['rationale']}",
+            f"Expected output: {proposal['expected_output']}",
+        ]
+        if proposal.get("force_reason"):
+            lines.append(f"Routing hint: {proposal['force_reason']}")
+        lines.extend(
+            [
+                "",
+                f"Proposal: `{created.get('update_id', '')}`",
+                f"Approve: `/route confirm {created.get('update_id', '')}`",
+                f"Deny: `/route deny {created.get('update_id', '')}`",
+            ]
+        )
+        return "\n".join(lines)
     
     async def _handle_reset_command(self, event: MessageEvent) -> str:
         """Handle /new or /reset command."""
@@ -1324,7 +1479,7 @@ class GatewayRunner:
             route_kind = str(route.get("kind", "")).strip()
             if route_kind == "paperclip_issue" and category == "clarification_required":
                 lines.extend(["", f"Reply: `/inbox answer {update_id} <your answer>`"])
-            elif route_kind == "paperclip_reroute":
+            elif route_kind in {"paperclip_reroute", "gateway_route_proposal"}:
                 lines.extend(
                     [
                         "",
@@ -1536,10 +1691,12 @@ class GatewayRunner:
             if not update_id:
                 return "Use `/route confirm <update_id> [target]`."
             routed = confirm_inbox_reroute(update_id, target=target, scope_key=self._operator_scope_key())
-            return (
-                f"✅ Confirmed reroute for `{routed.get('identifier', routed.get('issue_id', 'issue'))}`"
-                f" to `{routed.get('target_agent_name', routed.get('target_agent_id', 'target'))}`."
-            )
+            issue_label = routed.get("identifier") or routed.get("issue_id") or "issue"
+            target_label = routed.get("target_agent_name") or routed.get("target_agent_id") or "target"
+            workflow_state = routed.get("workflow_state", "")
+            if workflow_state:
+                return f"✅ Routed `{issue_label}` to `{target_label}`. Workflow: `{workflow_state}`."
+            return f"✅ Confirmed reroute for `{issue_label}` to `{target_label}`."
         if args.lower().startswith("deny "):
             parts = args.split(None, 2)
             update_id = parts[1].strip() if len(parts) > 1 else ""
